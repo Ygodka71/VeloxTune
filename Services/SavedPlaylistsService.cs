@@ -94,6 +94,10 @@ namespace ModernPlayer.Services
     {
         private static readonly string StorageDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "VeloxTune");
+
+        private static readonly string LegacyStorageDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "ModernPlayer");
 
         private static readonly string StorageFilePath = Path.Combine(StorageDir, "playlists.json");
@@ -116,9 +120,17 @@ namespace ModernPlayer.Services
                 string filePath = StorageFilePath;
                 if (!File.Exists(filePath))
                 {
-                    // Fallback to local app directory if present
-                    string localPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "playlists.json");
-                    if (File.Exists(localPath)) filePath = localPath;
+                    string legacyPath = Path.Combine(LegacyStorageDir, "playlists.json");
+                    if (File.Exists(legacyPath))
+                    {
+                        filePath = legacyPath;
+                    }
+                    else
+                    {
+                        // Fallback to local app directory if present
+                        string localPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "playlists.json");
+                        if (File.Exists(localPath)) filePath = localPath;
+                    }
                 }
 
                 if (File.Exists(filePath))

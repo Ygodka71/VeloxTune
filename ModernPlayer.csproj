@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <Resource Include="icon.ico" />
+    <Resource Include="file_icon.ico" />
     <Resource Include="img\icon.png" />
     <Resource Include="img\playback_queue.png" />
     <Resource Include="img\playlist.png" />

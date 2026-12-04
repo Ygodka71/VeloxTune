@@ -14,6 +14,7 @@ namespace ModernPlayer
             AppDomain.CurrentDomain.UnhandledException += (s, args) => { };
             DispatcherUnhandledException += (s, args) => { args.Handled = true; };
             TaskScheduler.UnobservedTaskException += (s, args) => { args.SetObserved(); };
+            AppDomain.CurrentDomain.ProcessExit += (s, args) => { AppSettingsService.Save(); };
 
             base.OnStartup(e);
 
@@ -40,12 +41,15 @@ namespace ModernPlayer
             {
             }
 
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
             var mainWindow = new MainWindow(e.Args);
+            MainWindow = mainWindow;
             mainWindow.Show();
         }
 
         protected override void OnExit(ExitEventArgs e)
         {
+            AppSettingsService.Save();
             SingleInstanceManager.Cleanup();
             base.OnExit(e);
         }

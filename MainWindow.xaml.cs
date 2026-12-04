@@ -41,6 +41,8 @@ namespace ModernPlayer
         private bool _isHeaderMouseDown = false;
         private double _savedNormalWidth = 500;
         private double _savedNormalHeight = 640;
+        private bool _isLoaded = false;
+        private IntPtr _windowHandle = IntPtr.Zero;
         private DispatcherTimer? _toastTimer;
         private Action? _modalConfirmAction;
 
@@ -77,6 +79,40 @@ namespace ModernPlayer
 
         [DllImport("user32.dll")]
         public static extern bool ReleaseCapture();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FLASHWINFO
+        {
+            public uint cbSize;
+            public IntPtr hwnd;
+            public uint dwFlags;
+            public uint uCount;
+            public uint dwTimeout;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+        private void StopTaskbarFlash()
+        {
+            try
+            {
+                if (_windowHandle != IntPtr.Zero)
+                {
+                    var fi = new FLASHWINFO
+                    {
+                        cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(),
+                        hwnd = _windowHandle,
+                        dwFlags = 0, // FLASHW_STOP
+                        uCount = 0,
+                        dwTimeout = 0
+                    };
+                    FlashWindowEx(ref fi);
+                }
+            }
+            catch { }
+        }
 
         private const int WM_NCLBUTTONDOWN = 0xA1;
         private const int HTCAPTION = 2;
@@ -122,6 +158,14 @@ namespace ModernPlayer
             var helper = new WindowInteropHelper(this);
             ReleaseCapture();
             SendMessage(helper.Handle, WM_NCLBUTTONDOWN, (IntPtr)hitTest, IntPtr.Zero);
+            if (WindowState == WindowState.Normal)
+            {
+                double w = ActualWidth > 0 ? ActualWidth : Width;
+                double h = ActualHeight > 0 ? ActualHeight : Height;
+                if (w >= 420) _savedNormalWidth = w;
+                if (h >= 520) _savedNormalHeight = h;
+                SaveCurrentSettings();
+            }
         }
 
         private void Resize_Left(object sender, MouseButtonEventArgs e) => ResizeWindow(HTLEFT);
@@ -170,8 +214,26 @@ namespace ModernPlayer
             _skipDebounceTimer.Interval = TimeSpan.FromMilliseconds(120);
             _skipDebounceTimer.Tick += SkipDebounceTimer_Tick;
 
-            // Set initial default volume
-            SliderVolume.Value = _audioPlayer.Volume;
+            // Load persistent settings (window size/resolution, maximized state, repeat mode, volume)
+            AppSettingsService.Load();
+            var settings = AppSettingsService.Current;
+
+            double maxScreenWidth = SystemParameters.WorkArea.Width > 0 ? SystemParameters.WorkArea.Width : 1920;
+            double maxScreenHeight = SystemParameters.WorkArea.Height > 0 ? SystemParameters.WorkArea.Height : 1080;
+
+            _savedNormalWidth = Math.Clamp(settings.WindowWidth, 420, maxScreenWidth);
+            _savedNormalHeight = Math.Clamp(settings.WindowHeight, 520, maxScreenHeight);
+            Width = _savedNormalWidth;
+            Height = _savedNormalHeight;
+
+            if (settings.IsMaximized)
+            {
+                WindowState = WindowState.Maximized;
+            }
+
+            _playlistService.Repeat = settings.Repeat;
+            _audioPlayer.Volume = settings.Volume;
+            SliderVolume.Value = settings.Volume;
 
             ApplyLocalization();
             UpdateCounts();
@@ -179,13 +241,23 @@ namespace ModernPlayer
 
             SizeChanged += (s, e) =>
             {
-                if (WindowState == WindowState.Normal)
+                if (_isLoaded && WindowState == WindowState.Normal)
                 {
-                    if (e.NewSize.Width > 150) _savedNormalWidth = e.NewSize.Width;
-                    if (e.NewSize.Height > 150) _savedNormalHeight = e.NewSize.Height;
+                    if (e.NewSize.Width >= 420)
+                    {
+                        _savedNormalWidth = e.NewSize.Width;
+                        AppSettingsService.Current.WindowWidth = _savedNormalWidth;
+                    }
+                    if (e.NewSize.Height >= 520)
+                    {
+                        _savedNormalHeight = e.NewSize.Height;
+                        AppSettingsService.Current.WindowHeight = _savedNormalHeight;
+                    }
+                    SaveCurrentSettings();
                 }
             };
 
+            Closing += (s, e) => SaveCurrentSettings();
             Loaded += MainWindow_Loaded;
             Closed += MainWindow_Closed;
         }
@@ -206,7 +278,7 @@ namespace ModernPlayer
             BtnPlayPause.ToolTip = LocalizationService.PlayPause;
             BtnNext.ToolTip = LocalizationService.NextFile;
             BtnVolumeMute.ToolTip = LocalizationService.VolumeMute;
-            SliderVolume.ToolTip = LocalizationService.VolumeControl;
+            SliderVolume.ToolTip = $"{LocalizationService.Volume}: {(int)Math.Round(SliderVolume.Value * 100)}%";
 
             // Drawer tooltips & text
             BtnDrawerClose.ToolTip = LocalizationService.ClosePanel;
@@ -244,16 +316,26 @@ namespace ModernPlayer
 
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            if (WindowState == WindowState.Normal)
+            _isLoaded = true;
+            if (AppSettingsService.Current.IsMaximized)
             {
-                _savedNormalWidth = ActualWidth > 150 ? ActualWidth : 500;
-                _savedNormalHeight = ActualHeight > 150 ? ActualHeight : 640;
+                WindowState = WindowState.Maximized;
             }
 
-            // Set window icon safely
+            // Set window icon using IconBitmapDecoder (picks full-res frame instead of BitmapImage's 16x16 frame 0)
             try
             {
-                Icon = new BitmapImage(new Uri("pack://application:,,,/icon.ico", UriKind.RelativeOrAbsolute));
+                var decoder = new IconBitmapDecoder(
+                    new Uri("pack://application:,,,/icon.ico", UriKind.RelativeOrAbsolute),
+                    BitmapCreateOptions.None,
+                    BitmapCacheOption.OnLoad);
+                var bestFrame = decoder.Frames
+                    .OrderByDescending(f => f.PixelWidth)
+                    .FirstOrDefault();
+                if (bestFrame != null)
+                {
+                    Icon = bestFrame;
+                }
             }
             catch
             {
@@ -286,24 +368,67 @@ namespace ModernPlayer
             var source = PresentationSource.FromVisual(this) as HwndSource;
             if (source != null)
             {
+                _windowHandle = source.Handle;
                 source.AddHook(WndProc);
-                RegisterGlobalHotKeys(source.Handle);
+                RegisterGlobalHotKeys(_windowHandle);
             }
         }
 
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
-            var source = PresentationSource.FromVisual(this) as HwndSource;
-            if (source != null)
+            try
             {
-                UnregisterGlobalHotKeys(source.Handle);
+                if (_windowHandle != IntPtr.Zero)
+                {
+                    UnregisterGlobalHotKeys(_windowHandle);
+                }
             }
-            CleanupHeadphoneControls();
-            SingleInstanceManager.FileReceived -= OnExternalFileReceived;
-            _timer.Stop();
-            _seekHoverTimer.Stop();
-            _skipDebounceTimer.Stop();
-            _audioPlayer.Dispose();
+            catch { }
+
+            try { CleanupHeadphoneControls(); } catch { }
+            try { SingleInstanceManager.FileReceived -= OnExternalFileReceived; } catch { }
+            try { _timer.Stop(); } catch { }
+            try { _seekHoverTimer.Stop(); } catch { }
+            try { _skipDebounceTimer.Stop(); } catch { }
+            try { _audioPlayer.Dispose(); } catch { }
+            try { SaveCurrentSettings(); } catch { }
+            try { Application.Current.Shutdown(); } catch { }
+        }
+
+        private void SaveCurrentSettings()
+        {
+            try
+            {
+                AppSettingsService.Current.Volume = _audioPlayer.Volume;
+                AppSettingsService.Current.Repeat = _playlistService.Repeat;
+                AppSettingsService.Current.IsMaximized = (WindowState == WindowState.Maximized);
+
+                if (WindowState == WindowState.Normal)
+                {
+                    double w = ActualWidth > 0 ? ActualWidth : Width;
+                    double h = ActualHeight > 0 ? ActualHeight : Height;
+                    if (w >= 420)
+                    {
+                        _savedNormalWidth = w;
+                        AppSettingsService.Current.WindowWidth = w;
+                    }
+                    if (h >= 520)
+                    {
+                        _savedNormalHeight = h;
+                        AppSettingsService.Current.WindowHeight = h;
+                    }
+                }
+                else
+                {
+                    AppSettingsService.Current.WindowWidth = _savedNormalWidth >= 420 ? _savedNormalWidth : 500;
+                    AppSettingsService.Current.WindowHeight = _savedNormalHeight >= 520 ? _savedNormalHeight : 640;
+                }
+
+                AppSettingsService.Save();
+            }
+            catch
+            {
+            }
         }
 
         private void OnExternalFileReceived(string filePath)
@@ -324,15 +449,12 @@ namespace ModernPlayer
                             _playlistService.PlaySingleFile(filePath);
                         }
 
-                        // Restore window if minimized and bring to foreground
+                        // Restore window if minimized without forcing focus steal (prevents Windows orange taskbar flash)
                         if (WindowState == WindowState.Minimized)
                         {
                             WindowState = WindowState.Normal;
                         }
-                        Activate();
-                        Topmost = true;
-                        Topmost = false;
-                        Focus();
+                        StopTaskbarFlash();
                     }
                 }
                 catch
@@ -585,15 +707,18 @@ namespace ModernPlayer
             if (WindowState == WindowState.Maximized)
             {
                 WindowState = WindowState.Normal;
-                Width = _savedNormalWidth > 150 ? _savedNormalWidth : 500;
-                Height = _savedNormalHeight > 150 ? _savedNormalHeight : 640;
+                Width = _savedNormalWidth >= 420 ? _savedNormalWidth : 500;
+                Height = _savedNormalHeight >= 520 ? _savedNormalHeight : 640;
             }
             else
             {
-                if (ActualWidth > 150) _savedNormalWidth = ActualWidth;
-                if (ActualHeight > 150) _savedNormalHeight = ActualHeight;
+                double w = ActualWidth > 0 ? ActualWidth : Width;
+                double h = ActualHeight > 0 ? ActualHeight : Height;
+                if (w >= 420) _savedNormalWidth = w;
+                if (h >= 520) _savedNormalHeight = h;
                 WindowState = WindowState.Maximized;
             }
+            if (_isLoaded) SaveCurrentSettings();
         }
 
         private void Window_StateChanged(object? sender, EventArgs e)
@@ -602,15 +727,19 @@ namespace ModernPlayer
             {
                 OuterBorder.Margin = new Thickness(0);
                 OuterBorder.CornerRadius = new CornerRadius(0);
-                PathMaximize.Data = Geometry.Parse("M 2 4 H 8 V 10 H 2 Z M 4 2 H 10 V 8 H 8");
+                PathMaximize.Data = Geometry.Parse("M 1.5 4 H 8.5 V 10.5 H 1.5 Z M 3.5 4 V 1.5 H 10.5 V 8.5 H 8.5");
                 BtnMaximize.ToolTip = LocalizationService.Restore;
+                AppSettingsService.Current.IsMaximized = true;
+                AppSettingsService.Save();
             }
-            else
+            else if (WindowState == WindowState.Normal)
             {
                 OuterBorder.Margin = new Thickness(0);
                 OuterBorder.CornerRadius = new CornerRadius(18);
-                PathMaximize.Data = Geometry.Parse("M 1 1 H 10 V 10 H 1 Z");
+                PathMaximize.Data = Geometry.Parse("M 1.5 1.5 H 10.5 V 10.5 H 1.5 Z");
                 BtnMaximize.ToolTip = LocalizationService.Maximize;
+                AppSettingsService.Current.IsMaximized = false;
+                AppSettingsService.Save();
             }
         }
 
@@ -694,6 +823,8 @@ namespace ModernPlayer
         private void BtnRepeat_Click(object sender, RoutedEventArgs e)
         {
             _playlistService.CycleRepeat();
+            AppSettingsService.Current.Repeat = _playlistService.Repeat;
+            AppSettingsService.Save();
             UpdateRepeatUi();
         }
 
@@ -704,19 +835,19 @@ namespace ModernPlayer
             switch (_playlistService.Repeat)
             {
                 case RepeatMode.Off:
-                    PathRepeat.Stroke = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+                    BtnRepeat.ClearValue(ForegroundProperty);
                     BorderRepeatOneBadge.Visibility = Visibility.Collapsed;
                     BtnRepeat.ToolTip = LocalizationService.RepeatOff;
                     BtnRepeat.Background = Brushes.Transparent;
                     break;
                 case RepeatMode.All:
-                    PathRepeat.Stroke = (Brush)FindResource("AccentBrush");
+                    BtnRepeat.Foreground = (Brush)FindResource("AccentBrush");
                     BorderRepeatOneBadge.Visibility = Visibility.Collapsed;
                     BtnRepeat.ToolTip = LocalizationService.RepeatAll;
                     BtnRepeat.Background = new SolidColorBrush(Color.FromArgb(0x33, 0x06, 0xB6, 0xD4));
                     break;
                 case RepeatMode.One:
-                    PathRepeat.Stroke = (Brush)FindResource("AccentBrush");
+                    BtnRepeat.Foreground = (Brush)FindResource("AccentBrush");
                     BorderRepeatOneBadge.Visibility = Visibility.Visible;
                     BtnRepeat.ToolTip = LocalizationService.RepeatOne;
                     BtnRepeat.Background = new SolidColorBrush(Color.FromArgb(0x33, 0x06, 0xB6, 0xD4));
@@ -738,12 +869,15 @@ namespace ModernPlayer
                 _audioPlayer.Volume = restore;
                 SliderVolume.Value = restore;
             }
+            AppSettingsService.Current.Volume = _audioPlayer.Volume;
+            AppSettingsService.Save();
         }
 
         private void SliderVolume_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_audioPlayer == null) return;
             _audioPlayer.Volume = (float)e.NewValue;
+            AppSettingsService.Current.Volume = _audioPlayer.Volume;
 
             if (PathVolume != null)
             {
@@ -793,6 +927,8 @@ namespace ModernPlayer
                 UpdateVolumeFromMouse(pos);
                 SliderVolume.ReleaseMouseCapture();
                 _isUserDraggingVolume = false;
+                AppSettingsService.Current.Volume = _audioPlayer.Volume;
+                AppSettingsService.Save();
                 e.Handled = true;
             }
         }
